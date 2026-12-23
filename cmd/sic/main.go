@@ -7,7 +7,7 @@
 //
 // Usage:
 //
-//	sic [--sh | --kill] <target> [--] <command> [<arg> ...]
+//	sic [--sh | --kill] [--] <target> [--] <command> [<arg> ...]
 //
 // A target is a host, optionally followed by container hops separated by '/':
 //
@@ -29,11 +29,13 @@ package main
 
 import (
 	_ "embed"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 )
 
 // sickill runs on the far end as `python3 -`, so it needs no installation there.
@@ -46,15 +48,26 @@ import (
 //go:embed sickill.py
 var sickillPy []byte
 
+const (
+	maxOuterNetstringBytes = 1 << 24
+	maxArgvBytes           = 1 << 20
+	maxArgvCount           = 4096
+)
+
 func fatal(format string, a ...interface{}) {
 	fmt.Fprintf(os.Stderr, "sic: "+format+"\n", a...)
 	os.Exit(1)
 }
 
-func usage() {
-	fmt.Fprintln(os.Stderr, "Usage: sic [--sh | --kill] <target> [--] <command> [<arg> ...]")
-	fmt.Fprintln(os.Stderr, "  --kill <target> <pattern> [-x] [--force] [-s SIGNAL]  kill by pattern, never your own tree")
-	os.Exit(1)
+func usage(code int) {
+	out := os.Stderr
+	if code == 0 {
+		out = os.Stdout
+	}
+	fmt.Fprintln(out, "Usage: sic [--sh | --kill] [--] <target> [--] <command> [<arg> ...]")
+	fmt.Fprintln(out, "  --sh                                                   run via sh -c on the target")
+	fmt.Fprintln(out, "  --kill <target> <pattern> [-x] [--force] [-s SIGNAL]   kill by pattern, never your own tree")
+	os.Exit(code)
 }
 
 // loadNest returns the runtime nest for a host from /etc/sic/hosts.toml. Only called when
@@ -69,7 +82,7 @@ func loadNest(host string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	nest, ok := cfg[host]
+	nest, ok := lookupHostNest(cfg, host)
 	if !ok {
 		return nil, fmt.Errorf("no [%s] stanza in %s (needed to resolve hops)", host, path)
 	}
@@ -79,32 +92,43 @@ func loadNest(host string) ([]string, error) {
 func main() {
 	args := os.Args[1:]
 
-	// Leading flags. Everything after the target is the command.
+	// Leading flags. `--` ends flag parsing so a target starting with '-' can still be named.
 	shMode, killMode := false, false
 	for len(args) > 0 {
-		if args[0] == "--sh" {
+		switch args[0] {
+		case "-h", "--help":
+			usage(0)
+		case "--sh":
 			shMode = true
 			args = args[1:]
-			continue
-		}
-		if args[0] == "--kill" {
+		case "--kill":
 			killMode = true
 			args = args[1:]
-			continue
+		case "--":
+			args = args[1:]
+			goto flagsDone
+		default:
+			if strings.HasPrefix(args[0], "-") {
+				fatal("unknown flag %q (use -- before a target starting with '-')", args[0])
+			}
+			goto flagsDone
 		}
-		break
 	}
+flagsDone:
 	if shMode && killMode {
 		fatal("--sh and --kill are mutually exclusive")
 	}
 	if len(args) < 1 {
-		usage()
+		usage(1)
 	}
 
 	target := args[0]
 	rest := args[1:]
-	// Optional explicit separator so a command whose first token looks like a flag survives.
+	// Optional explicit separator so a command whose first token looks like a flag or
+	// contains spaces survives verbatim.
+	explicitSep := false
 	if len(rest) > 0 && rest[0] == "--" {
+		explicitSep = true
 		rest = rest[1:]
 	}
 	if len(rest) == 0 {
@@ -112,9 +136,8 @@ func main() {
 	}
 	// A whole command line quoted into one word can only fail, and it fails in a
 	// way that blames the far end. Say so here, where the intent is still visible.
-	// Not in --kill mode: there `rest` is a pattern, and a pattern is allowed to
-	// look like anything at all.
-	if !shMode && !killMode && looksLikeShellLine(rest) {
+	// Skipped when the user explicitly passed `--`, or in --sh / --kill mode.
+	if !shMode && !killMode && !explicitSep && looksLikeShellLine(rest) {
 		fatal("%s", shellLineHint(rest[0]))
 	}
 
@@ -137,7 +160,22 @@ func main() {
 		}
 	}
 
+	// Validate argv bounds locally so oversized commands fail clearly before opening ssh.
+	if len(cmdArgv) > maxArgvCount {
+		fatal("too many arguments (%d > %d)", len(cmdArgv), maxArgvCount)
+	}
+	argvTotal := 0
+	for _, a := range cmdArgv {
+		argvTotal += len(a)
+	}
+	if argvTotal > maxArgvBytes {
+		fatal("command argv too large (%d bytes > %d); pipe large data over stdin instead", argvTotal, maxArgvBytes)
+	}
+
 	host, hops := parseTarget(target)
+	if host == "" {
+		fatal("empty host in target %q", target)
+	}
 
 	var verbs []string
 	if len(hops) > 0 {
@@ -152,9 +190,13 @@ func main() {
 	}
 
 	frame := buildChain(verbs, cmdArgv, nil)
+	if len(frame)-5 > maxOuterNetstringBytes {
+		fatal("framed request too large (%d bytes > %d)", len(frame)-5, maxOuterNetstringBytes)
+	}
 
 	// ssh -T: never a pty — the frame is binary and a pty would mangle it (CR/LF, echo).
-	cmd := exec.Command("ssh", "-T", "-o", "StrictHostKeyChecking=no", host, "sicd")
+	// BatchMode=yes prevents hanging on interactive password prompts when invoked non-interactively.
+	cmd := exec.Command("ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", host, "sicd")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		fatal("stdin pipe: %v", err)
@@ -167,11 +209,10 @@ func main() {
 
 	// Write the onion, THEN forward our own stdin (the v1 client set Stdin to the frame alone
 	// and dropped everything after — so `sic host 'cat >f' <local` wrote a zero-byte file).
-	// The copy runs in a goroutine we abandon on exit: a command that ignores stdin
-	// (`sic host echo hi` on a tty) must not block on a tty read that never EOFs.
 	if _, err := stdin.Write(frame); err != nil {
 		fatal("write frame: %v", err)
 	}
+	var copyDone chan error
 	if killMode {
 		// The script IS the far end's stdin -- our own stdin stays untouched, so
 		// `sic --kill` works from a terminal without blocking on a read that never EOFs.
@@ -180,16 +221,33 @@ func main() {
 		}
 		stdin.Close()
 	} else {
+		copyDone = make(chan error, 1)
 		go func() {
-			io.Copy(stdin, os.Stdin)
+			_, copyErr := io.Copy(stdin, os.Stdin)
 			stdin.Close()
+			copyDone <- copyErr
 		}()
 	}
 
-	if err := cmd.Wait(); err != nil {
-		if ee, ok := err.(*exec.ExitError); ok {
+	waitErr := cmd.Wait()
+	// Surface genuine local stdin read errors instead of silently returning 0 on truncated input.
+	if copyDone != nil {
+		select {
+		case copyErr := <-copyDone:
+			if copyErr != nil && !errors.Is(copyErr, syscall.EPIPE) && !errors.Is(copyErr, os.ErrClosed) {
+				fmt.Fprintf(os.Stderr, "sic: forward stdin: %v\n", copyErr)
+				os.Exit(1)
+			}
+		default:
+		}
+	}
+	if waitErr != nil {
+		if ee, ok := waitErr.(*exec.ExitError); ok {
+			if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+				os.Exit(128 + int(ws.Signal()))
+			}
 			os.Exit(ee.ExitCode())
 		}
-		fatal("ssh: %v", err)
+		fatal("ssh: %v", waitErr)
 	}
 }

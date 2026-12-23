@@ -10,20 +10,23 @@ ssh, three over lmcp (wrapper, subshell fork, command substitution).
 The fix is not "be careful with the pattern". It is to make the caller's own
 process tree unkillable by construction:
 
-    taboo = every ancestor of this process (up to, but excluding, PID 1)
-            + every descendant of each of those ancestors
+    taboo = self
+            + descendants(self)
+            + ancestors(self) below PID 1
+            + any fork carrying the exact command line of a MATCHING ancestor
+              (an invocation wrapper whose cmdline contains the pattern) and
+              its descendants
 
-That covers self, the shell wrapper, sibling forks and the transport (sshd /
-sicd), because they all hang off a shared ancestor. Everything else is fair game.
+Generic non-matching ancestors (e.g. sshd, bash) are excluded by PID only, so
+unrelated sibling sessions and background jobs launched from other shells stay
+killable.
 
-Default is to LIST, not to kill. Killing needs --force. This is not a dry-run
-pretence: the listing is a real listing of real matches, and it is the output
-you act on.
+Default is to LIST, not to kill. Killing needs --force.
 
 Exit codes:
-    0  matches found (listed, or killed with --force)
+    0  matches found (listed, or all signalled with --force)
     1  no match
-    2  usage / runtime error
+    2  usage / runtime / permission error
 """
 
 import argparse
@@ -35,16 +38,32 @@ import sys
 PROC = "/proc"
 
 
-def read_cmdline(pid):
-    """Full command line of pid with NULs turned into spaces, or None if gone."""
+def read_raw_cmdline(pid):
+    """Raw /proc/<pid>/cmdline bytes, or None if gone / kernel thread."""
     try:
         with open(f"{PROC}/{pid}/cmdline", "rb") as fh:
             raw = fh.read()
-    except (OSError, IOError):
+    except OSError:
         return None
     if not raw:
-        return None  # kernel thread -- never a kill target here
+        return None
+    return raw
+
+
+def read_cmdline(pid):
+    """Full command line of pid with NULs turned into spaces, or None if gone."""
+    raw = read_raw_cmdline(pid)
+    if raw is None:
+        return None
     return raw.replace(b"\0", b" ").decode("utf-8", "replace").strip()
+
+
+def read_argv0(pid):
+    """Raw argv[0] before the first NUL byte, or None if gone."""
+    raw = read_raw_cmdline(pid)
+    if raw is None:
+        return None
+    return raw.split(b"\0", 1)[0].decode("utf-8", "replace")
 
 
 def read_ppid(pid):
@@ -52,7 +71,7 @@ def read_ppid(pid):
     try:
         with open(f"{PROC}/{pid}/stat", "rb") as fh:
             data = fh.read().decode("utf-8", "replace")
-    except (OSError, IOError):
+    except OSError:
         return None
     # comm is in parentheses and may itself contain spaces AND parentheses,
     # so split after the LAST ')' rather than on whitespace.
@@ -73,7 +92,7 @@ def all_pids():
 
 
 def build_tree(pids):
-    """Return {ppid: [child, ...]} and {pid: ppid}."""
+    """Return {pid: ppid} and {ppid: [child, ...]}."""
     parent = {}
     children = {}
     for pid in pids:
@@ -113,34 +132,33 @@ def descendants(pid, children):
     return out
 
 
-def taboo_set(me, parent, children):
+def taboo_set(me, parent, children, matcher=None):
     """Every pid that must survive.
 
-    Deliberately NOT "every descendant of every ancestor" -- that was the first
-    attempt and it is too wide: a process started from the same shell is a
-    sibling, so killing a background job you launched yourself would silently
-    match nothing. The tests caught it.
-
-    What actually has to be spared is the caller's own chain plus the forks of
-    the invocation wrapper. Those forks (an MCP `sh -c '(...)'` subshell, a
-    command substitution) are recognisable because they carry EXACTLY the same
-    command line as one of my ancestors -- that is what makes them phantoms in
-    the first place. A real victim never does.
+    Spares self, self's descendants, and self's ancestors (below PID 1).
+    Additionally spares forks of an invocation wrapper (e.g. an MCP
+    `sh -c '(...)'` subshell) whose cmdline matches an ancestor that ITSELF
+    matches the target pattern -- never generic non-matching ancestors like
+    `/bin/sh`, `bash`, or `sshd`, which would otherwise shield unrelated
+    sibling shells and their background jobs.
     """
     taboo = {me}
-    taboo |= descendants(me, children)          # substitutions inside my own call
+    taboo |= descendants(me, children)
 
     anc = ancestors(me, parent)
     taboo.update(anc)
 
-    # Forks of the wrapper: same command line as an ancestor, anywhere on the box.
     anc_cmdlines = set()
     for a in anc:
         cmd = read_cmdline(a)
-        if cmd:
+        if not cmd:
+            continue
+        if matcher is None or matcher(a, cmd):
             anc_cmdlines.add(cmd)
+
     if anc_cmdlines:
-        for pid in list(children.keys()) + [p for kids in children.values() for p in kids]:
+        seen_pids = set(parent.keys()) | set(children.keys())
+        for pid in seen_pids:
             if pid in taboo:
                 continue
             cmd = read_cmdline(pid)
@@ -150,17 +168,42 @@ def taboo_set(me, parent, children):
     return taboo
 
 
+def resolve_signal(spec):
+    """Resolve signal name or number into (signal_int, display_name)."""
+    if spec.isdigit():
+        num = int(spec)
+        try:
+            s = signal.Signals(num)
+            return int(s), s.name
+        except ValueError:
+            raise SystemExit(f"sickill: unknown signal: {spec}")
+    name = "SIG" + spec.upper().removeprefix("SIG")
+    sig = getattr(signal, name, None)
+    if sig is None:
+        raise SystemExit(f"sickill: unknown signal: {spec}")
+    return int(sig), name
+
+
 def find_matches(pattern, exact_name=False):
     """Return [(pid, cmdline)] matching pattern, with our own tree removed."""
     me = os.getpid()
     pids = all_pids()
     parent, children = build_tree(pids)
-    taboo = taboo_set(me, parent, children)
 
-    try:
-        rx = re.compile(pattern)
-    except re.error as exc:
-        raise SystemExit(f"sickill: bad pattern: {exc}")
+    rx = None
+    if not exact_name:
+        try:
+            rx = re.compile(pattern)
+        except re.error as exc:
+            raise SystemExit(f"sickill: bad pattern: {exc}")
+
+    def matches(pid, cmd):
+        if exact_name:
+            argv0 = read_argv0(pid)
+            return argv0 is not None and os.path.basename(argv0) == pattern
+        return rx.search(cmd) is not None
+
+    taboo = taboo_set(me, parent, children, matcher=matches)
 
     hits = []
     for pid in sorted(pids):
@@ -169,13 +212,7 @@ def find_matches(pattern, exact_name=False):
         cmd = read_cmdline(pid)
         if cmd is None:
             continue
-        if exact_name:
-            # compare against argv[0]'s basename only -- the pgrep -x semantics
-            # that cannot match a caller who merely mentions the name
-            argv0 = cmd.split(" ", 1)[0]
-            if os.path.basename(argv0) != pattern:
-                continue
-        elif not rx.search(cmd):
+        if not matches(pid, cmd):
             continue
         hits.append((pid, cmd))
     return hits
@@ -196,13 +233,7 @@ def main():
     ap.add_argument("--width", type=int, default=110, help="truncate listed command lines")
     args = ap.parse_args()
 
-    try:
-        if args.signal.isdigit():
-            sig = int(args.signal)
-        else:
-            sig = getattr(signal, "SIG" + args.signal.upper().removeprefix("SIG"))
-    except AttributeError:
-        raise SystemExit(f"sickill: unknown signal: {args.signal}")
+    sig, sig_name = resolve_signal(args.signal)
 
     hits = find_matches(args.pattern, exact_name=args.exact)
     if not hits:
@@ -213,7 +244,7 @@ def main():
         print(f"  {pid:>8}  {cmd[:args.width]}")
 
     if not args.force:
-        print(f"sickill: {len(hits)} match(es), nothing signalled. Add --force to send SIG{args.signal.upper()}.")
+        print(f"sickill: {len(hits)} match(es), nothing signalled. Add --force to send {sig_name}.")
         return 0
 
     killed, failed = 0, 0
@@ -226,9 +257,12 @@ def main():
         except PermissionError:
             failed += 1
             print(f"sickill: no permission for pid {pid}", file=sys.stderr)
-    print(f"sickill: sent SIG{args.signal.upper()} to {killed} process(es)"
+        except OSError as exc:
+            failed += 1
+            print(f"sickill: failed to signal pid {pid}: {exc}", file=sys.stderr)
+    print(f"sickill: sent {sig_name} to {killed} process(es)"
           + (f", {failed} refused" if failed else ""))
-    return 0
+    return 2 if failed else 0
 
 
 if __name__ == "__main__":

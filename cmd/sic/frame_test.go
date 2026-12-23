@@ -74,7 +74,7 @@ func TestBuildChain(t *testing.T) {
 	if got, want := buildChain(nil, cmd, payload), v2Frame(cmd, payload); !bytes.Equal(got, want) {
 		t.Fatal("zero hops must equal a single v2 frame")
 	}
-	verbs := []string{"incus exec c --", "docker exec d"}
+	verbs := []string{"incus exec c --", "docker exec -i d"}
 	want := wrapHop(verbs[0], wrapHop(verbs[1], v2Frame(cmd, payload)))
 	if got := buildChain(verbs, cmd, payload); !bytes.Equal(got, want) {
 		t.Fatal("buildChain must fold verbs[0] as the outermost layer")

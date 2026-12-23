@@ -598,15 +598,19 @@ type blockingReader struct{}
 func (blockingReader) Read([]byte) (int, error) { select {} }
 
 func TestPumpStdinReturnsOnChildExitDespiteBlockedStdin(t *testing.T) {
-	// Regression for the fleet-wide hang: a never-EOFing stdin must NOT keep sicd blocked in the
-	// copy after the child has exited. pumpStdin must return the child's status promptly.
+	// Regression for the fleet-wide hang AND the 50ms per-hop sleep penalty: a never-EOFing stdin
+	// must NOT keep sicd blocked after the child exits, and must return promptly (< 25ms).
 	dst := &errWriteCloser{}
 	done := make(chan int, 1)
+	start := time.Now()
 	go func() { done <- pumpStdin(dst, blockingReader{}, func() int { return 7 }, io.Discard) }()
 	select {
 	case code := <-done:
 		if code != 7 {
 			t.Fatalf("expected the child's status 7, got %d", code)
+		}
+		if elapsed := time.Since(start); elapsed > 25*time.Millisecond {
+			t.Fatalf("pumpStdin took %v on child exit (50ms sleep regression)", elapsed)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("pumpStdin hung on a never-EOFing stdin after the child exited (the bug)")

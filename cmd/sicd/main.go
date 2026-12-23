@@ -21,7 +21,10 @@ func readNetstring(buf []byte) ([]byte, bool) {
 	if i < 0 {
 		return nil, false
 	}
-	// Reject non-digit characters (including leading '+' or '-')
+	// Reject non-digit characters (including leading '+' or '-') and non-canonical leading zeros.
+	if i == 0 || (i > 1 && buf[0] == '0') {
+		return nil, false
+	}
 	for _, c := range buf[:i] {
 		if c < '0' || c > '9' {
 			return nil, false
@@ -75,7 +78,7 @@ func readNetstringStream(r *bufio.Reader) ([]byte, bool) {
 			return nil, false
 		}
 	}
-	if len(lenBuf) == 0 {
+	if len(lenBuf) == 0 || (len(lenBuf) > 1 && lenBuf[0] == '0') {
 		return nil, false
 	}
 	n, err := strconv.Atoi(string(lenBuf))
@@ -373,16 +376,16 @@ func pumpStdin(dst io.WriteCloser, src io.Reader, reap func() int, errOut io.Wri
 	case status := <-childExited:
 		// The child exited BEFORE the copy finished: it did not need the rest of stdin (e.g. a
 		// command that ignores stdin, like `true`). Stop forwarding — abandon the (possibly
-		// blocked) read. This is the hang fix. Still honour a truncation the child DID care
-		// about if the copy is finishing this very instant, but bound the wait so a genuinely
-		// blocked stdin cannot re-introduce the hang.
+		// blocked) read without paying a 50ms sleep per hop. Close dst immediately and give an
+		// already-failing in-flight copy a tiny window to report its error.
+		dst.Close()
 		select {
 		case err := <-copyDone:
-			if err != nil && !errors.Is(err, syscall.EPIPE) {
+			if err != nil && !errors.Is(err, syscall.EPIPE) && !errors.Is(err, os.ErrClosed) {
 				fmt.Fprintf(errOut, "sicd: forward stdin: %v\n", err)
 				return 1
 			}
-		case <-time.After(50 * time.Millisecond):
+		case <-time.After(1 * time.Millisecond):
 		}
 		return status
 	}

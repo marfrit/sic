@@ -2,16 +2,12 @@ package main
 
 import "testing"
 
-// WP5: verbFor maps a hop's runtime TYPE + container name to the runtime verb that enters it.
-// The inner-hop command is this verb with " sicd" appended (wrapHop does the append), so the
-// verb must end right where "sicd" should follow: incus/pct need the "--" argv separator,
-// docker exec does not. Unknown runtime is a hard error (fail-loud, never guess a verb).
 func TestVerbFor(t *testing.T) {
 	cases := []struct {
 		runtime, name, want string
 	}{
 		{"incus", "app", "incus exec app --"},
-		{"docker", "db", "docker exec db"},
+		{"docker", "db", "docker exec -i db"},
 		{"pct", "107", "pct exec 107 --"},
 	}
 	for _, tc := range cases {
@@ -24,6 +20,11 @@ func TestVerbFor(t *testing.T) {
 		}
 	}
 	if _, err := verbFor("bogus", "x"); err == nil {
-		t.Fatal("verbFor with an unknown runtime must return an error, not guess a verb")
+		t.Fatal("verbFor with an unknown runtime must return an error")
+	}
+	for _, bad := range []string{"", "-v", "--flag", "a b", "a\tb"} {
+		if _, err := verbFor("incus", bad); err == nil {
+			t.Fatalf("verbFor with invalid hop name %q must return an error", bad)
+		}
 	}
 }

@@ -138,5 +138,72 @@ class ExactNameMode(unittest.TestCase):
         self.assertEqual(r.returncode, 1, f"-x should not match a mention:\n{r.stdout}")
 
 
+class Regressions(unittest.TestCase):
+    def test_signal_formatting_and_validation(self):
+        victim = start_victim()
+        self.addCleanup(lambda: (victim.kill(), victim.wait()))
+
+        # -s SIGKILL must not print "SIGSIGKILL"
+        r = run_sickill(MARKER, "-s", "SIGKILL")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("SIGKILL", r.stdout)
+        self.assertNotIn("SIGSIGKILL", r.stdout)
+
+        # Numeric signal -s 9 must format as SIGKILL, not SIG9
+        r2 = run_sickill(MARKER, "-s", "9")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("SIGKILL", r2.stdout)
+        self.assertNotIn("SIG9", r2.stdout)
+
+        # Invalid numeric signal must exit non-zero cleanly (no Python traceback)
+        r3 = run_sickill(MARKER, "-s", "99999")
+        self.assertNotEqual(r3.returncode, 0)
+        self.assertNotIn("Traceback", r3.stderr)
+
+    def test_generic_ancestor_shell_does_not_shield_sibling_jobs(self):
+        """A victim spawned under another /bin/sh must still be matched even when
+        sickill itself is invoked from a /bin/sh ancestor."""
+        sibling_marker = MARKER + "-sibling"
+        shell_victim = subprocess.Popen(
+            ["/bin/sh", "-c", f"exec {sys.executable} -c 'import time; time.sleep(120)' {sibling_marker}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(lambda: (shell_victim.kill(), shell_victim.wait()))
+        # Wait for victim exec
+        for _ in range(100):
+            try:
+                with open(f"/proc/{shell_victim.pid}/cmdline", "rb") as fh:
+                    if sibling_marker.encode() in fh.read():
+                        break
+            except OSError:
+                pass
+            time.sleep(0.02)
+
+        # Run sickill through a generic /bin/sh (whose cmdline does NOT carry the pattern)
+        r = subprocess.run(
+            ["/bin/sh", "-c", f"{sys.executable} {SICKILL} \"$1\"", "sh", sibling_marker],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(str(shell_victim.pid), r.stdout)
+
+    def test_permission_error_returns_nonzero(self):
+        """If os.kill refuses every matched PID with PermissionError, exit code must not be 0."""
+        # Test against init's sibling or mock via a tiny wrapper importing sickill
+        code = f"""
+import sys, unittest.mock
+sys.path.insert(0, {os.path.dirname(SICKILL)!r})
+import sickill
+with unittest.mock.patch.object(sickill, "find_matches", return_value=[(999999, "fake")]), \\
+     unittest.mock.patch.object(sickill.os, "kill", side_effect=PermissionError("denied")):
+    sys.argv = ["sickill", "fake", "--force"]
+    rc = sickill.main()
+sys.exit(rc)
+"""
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2, f"expected exit 2 on PermissionError, got {r.returncode}: {r.stdout}{r.stderr}")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

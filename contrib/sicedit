@@ -1,13 +1,47 @@
-#!/bin/sh
-# sicedit <path> <old> <new> — replace the single exact occurrence of <old>
-# with <new> in <path> (edit_file semantics). Args pass losslessly via sic.
-[ $# -ge 3 ] || { echo "usage: sicedit <path> <old> <new>" >&2; exit 2; }
-python3 - "$1" "$2" "$3" <<'PY'
+#!/usr/bin/env python3
+"""sicedit <path> <old> <new> — atomically replace the single exact occurrence of <old> with <new>."""
+
+import os
+import stat
 import sys
-p,o,n=sys.argv[1],sys.argv[2],sys.argv[3]
-s=open(p).read()
-c=s.count(o)
-if c==0: sys.stderr.write("sicedit: old_string not found\n"); sys.exit(1)
-if c>1:  sys.stderr.write("sicedit: old_string not unique (%d matches)\n"%c); sys.exit(1)
-open(p,'w').write(s.replace(o,n,1))
-PY
+import tempfile
+
+
+def main():
+    if len(sys.argv) < 4:
+        sys.stderr.write("usage: sicedit <path> <old> <new>\n")
+        return 2
+    path, old, new = sys.argv[1], sys.argv[2], sys.argv[3]
+    st = os.stat(path)
+    mode = stat.S_IMODE(st.st_mode)
+    with open(path, "r", encoding="utf-8") as fh:
+        content = fh.read()
+    count = content.count(old)
+    if count == 0:
+        sys.stderr.write("sicedit: old_string not found\n")
+        return 1
+    if count > 1:
+        sys.stderr.write(f"sicedit: old_string not unique ({count} matches)\n")
+        return 1
+    updated = content.replace(old, new, 1)
+
+    parent = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix=".sicedit-", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(updated)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

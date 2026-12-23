@@ -5,15 +5,12 @@ import (
 	"testing"
 )
 
-// WP6: resolveVerbs maps each hop to its verb via verbFor, keyed by DEPTH in the host's nest.
-// Too many hops for the declared nest depth is a hard error (fail-loud); an unknown runtime
-// propagates verbFor's error. Zero hops -> zero verbs (a bare host is a single v2 frame).
 func TestResolveVerbs(t *testing.T) {
 	got, err := resolveVerbs([]string{"app", "db"}, []string{"incus", "docker"})
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
-	want := []string{"incus exec app --", "docker exec db"}
+	want := []string{"incus exec app --", "docker exec -i db"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("resolveVerbs = %#v, want %#v", got, want)
 	}
@@ -28,5 +25,9 @@ func TestResolveVerbs(t *testing.T) {
 
 	if _, err := resolveVerbs([]string{"x"}, []string{"bogus"}); err == nil {
 		t.Fatal("an unknown runtime must propagate verbFor's error")
+	}
+
+	if _, err := resolveVerbs([]string{"", "db"}, []string{"pct", "docker"}); err == nil {
+		t.Fatal("empty hop segment must be rejected")
 	}
 }

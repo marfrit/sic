@@ -1,5 +1,51 @@
-#!/bin/sh
-# sicwrite <path> <content> — write content (passed as one argv by sic, so any
-# bytes survive) to path. Replaces the write_file tool for sic on any host.
-[ $# -ge 2 ] || { echo "usage: sicwrite <path> <content>" >&2; exit 2; }
-printf '%s' "$2" > "$1"
+#!/usr/bin/env python3
+"""sicwrite <path> [<content>] — atomically write content (from argv[2] or stdin) to path.
+
+Replaces write_file over sic. Passing content via stdin (`sic host sicwrite /path < file`)
+avoids Linux's 128 KiB MAX_ARG_STRLEN cap and keeps file contents out of argv.
+"""
+
+import os
+import stat
+import sys
+import tempfile
+
+
+def main():
+    if len(sys.argv) < 2 or len(sys.argv) > 3:
+        sys.stderr.write("usage: sicwrite <path> [<content>]\n")
+        return 2
+    path = sys.argv[1]
+    if len(sys.argv) == 3:
+        data = sys.argv[2].encode("utf-8")
+    else:
+        data = sys.stdin.buffer.read()
+
+    existing_mode = None
+    try:
+        st = os.stat(path)
+        existing_mode = stat.S_IMODE(st.st_mode)
+    except FileNotFoundError:
+        pass
+
+    parent = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix=".sicwrite-", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if existing_mode is not None:
+            os.chmod(tmp, existing_mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
